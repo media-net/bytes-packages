@@ -31,8 +31,8 @@ import GoogleMobileAds
 /// banner.
 /// Per-placement Media.net config the host provides at init: the Prebid
 /// stored-impression config ID and the GAM ad unit path. The requested ad
-/// sizes are owned by the adapter (see ``MediaNetAdAdapter/cardSizes`` /
-/// ``MediaNetAdAdapter/bottomSizes``), not the host.
+/// sizes come from the publisher's ad configuration; the host does not set
+/// them, and a placement it names no sizes for shows no ads.
 public struct MediaNetPlacementConfig {
     public let configID: String
     public let adUnitID: String
@@ -52,6 +52,9 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
     private let initializer: MediaNetSdkInitializer
     private let bannerFactory: BannerFactory
 
+    // Reads the configured sizes from the SDK; swapped in tests.
+    private let configuredSizes: (BytesAdPlacement) -> [BytesAdSize]
+
     /// Sends the `mnet_renderer_not_ready` beacon. Main thread only (called from
     /// `continueLoad`). Swapped in tests.
     static var reportRendererNotReady: (BytesAdPlacement) -> Void = { placement in
@@ -59,7 +62,7 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
     }
 
     /// Public constructor. The adapter owns the per-placement Prebid config
-    /// ID, GAM ad unit, and sizes; the SDK only passes a ``BytesAdPlacement``.
+    /// ID and GAM ad unit; the sizes come from the publisher's ad configuration.
     ///
     /// - Parameters:
     ///   - accountID: Media.net account ID.
@@ -92,8 +95,10 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
         card: MediaNetPlacementConfig,
         bottom: MediaNetPlacementConfig,
         initializer: MediaNetSdkInitializer,
-        bannerFactory: BannerFactory
+        bannerFactory: BannerFactory,
+        configuredSizes: @escaping (BytesAdPlacement) -> [BytesAdSize] = { Bytes.configuredAdSizes(for: $0) }
     ) {
+        self.configuredSizes = configuredSizes
         self.accountID = accountID
         self.bundleIdentifier = bundleIdentifier
         self.cardConfig = card
@@ -101,18 +106,6 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
         self.initializer = initializer
         self.bannerFactory = bannerFactory
     }
-
-    /// Standardized in-feed card sizes (multiformat).
-    public static let cardSizes: [BytesAdSize] = [
-        BytesAdSize(width: 360, height: 640),
-    ]
-
-    /// Standardized docked bottom-banner sizes. 320×100 is primary.
-    public static let bottomSizes: [BytesAdSize] = [
-        BytesAdSize(width: 320, height: 100),
-        .banner,                                 // 320×50
-        BytesAdSize(width: 300, height: 50),
-    ]
 
     /// Prebid account ID, sent on the OTA request as `pbsdk_account_id` so the server can fill `adt1`. Empty when blank.
     public var otaRequestParams: [String: String] {
@@ -132,12 +125,9 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
         }
     }
 
-    private static func sizes(for placement: BytesAdPlacement) -> [BytesAdSize] {
-        switch placement {
-        case .card: return cardSizes
-        case .bottom: return bottomSizes
-        @unknown default: return cardSizes
-        }
+    /// The configured sizes for `placement`; empty when the ad configuration names none.
+    private func sizes(for placement: BytesAdPlacement) -> [BytesAdSize] {
+        configuredSizes(placement)
     }
 
     private static func formats(for placement: BytesAdPlacement) -> AdMediaFormat {
@@ -157,11 +147,11 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
     }
 
     public func requestedAdSizes(for placement: BytesAdPlacement) -> [BytesAdSize] {
-        Self.sizes(for: placement)
+        sizes(for: placement)
     }
 
     public func maxAdSize(for placement: BytesAdPlacement) -> BytesAdSize? {
-        Self.sizes(for: placement).max { $0.height < $1.height }
+        sizes(for: placement).max { $0.height < $1.height }
     }
 
     /// `<MediaNetAdSDK version>__<renderer version>`, for example `1.1.0__1.1.0`.
@@ -174,14 +164,6 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
     // so if the two diverge again, svr reports the wrong renderer version.
     private static let cachedCodeVersion =
         "\(MediaNetAdSDKClient.shared.sdkVersion)__\(MNRPluginRenderer.shared.version)"
-
-    static func maxSize(for placement: BytesAdPlacement) -> BytesAdSize? {
-        let sizes = sizes(for: placement)
-        guard let maxWidth = sizes.map(\.width).max(), let maxHeight = sizes.map(\.height).max() else {
-            return nil
-        }
-        return BytesAdSize(width: maxWidth, height: maxHeight)
-    }
 
     /// Starts the Media.net wrapper init (and the renderer plugin's
     /// registration) at Bytes SDK init, so the plugin is usually registered —
@@ -206,7 +188,20 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
         // doc. BytesBannerAd marshals `loadBanner` to main before this
         // runs, so we are on main here.
         let config = config(for: placement)
-        let sizes = Self.sizes(for: placement)
+        let sizes = sizes(for: placement)
+        guard !sizes.isEmpty else {
+            log.notice("loadBanner placement=\(String(describing: placement), privacy: .public) skipped — the ad configuration names no sizes")
+            let handle = SkippedBannerHandle()
+            // Async so the caller holds the handle before it hears back, as with a real load.
+            DispatchQueue.main.async { [weak handle] in
+                guard let handle, !handle.isDestroyed else { return }
+                callback.onAdLoadFailed(
+                    BytesAdError(code: BytesAdError.codeNoFill, message: "no ad sizes configured for \(placement)")
+                )
+            }
+            return handle
+        }
+        // The configuration lists its preferred size first; a video request goes out at that one alone.
         let cgSize = CGSize(width: sizes[0].width, height: sizes[0].height)
         let additionalCGSizes = sizes.dropFirst().map {
             CGSize(width: $0.width, height: $0.height)
@@ -244,6 +239,7 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
                     banner: banner,
                     handle: handle,
                     placement: placement,
+                    requestedSizes: sizes,
                     callback: callback
                 )
             }
@@ -271,6 +267,7 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
         banner: MediaNetBanner,
         handle: MediaNetBannerHandle,
         placement: BytesAdPlacement,
+        requestedSizes: [BytesAdSize],
         callback: BytesAdAdapterCallback
     ) {
         guard !handle.isDestroyed else {
@@ -295,6 +292,7 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
             banner: banner,
             handle: handle,
             placement: placement,
+            requestedSizes: requestedSizes,
             callback: callback
         )
         banner.setListener(prebidListener)
@@ -309,6 +307,12 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
 }
 
 // MARK: - Handle
+
+/// Stands in for a load skipped before any banner was made.
+internal final class SkippedBannerHandle: BytesBannerAdHandle {
+    private(set) var isDestroyed = false
+    func destroy() { isDestroyed = true }
+}
 
 internal final class MediaNetBannerHandle: BytesBannerAdHandle {
     private let banner: MediaNetBanner
@@ -369,6 +373,7 @@ internal final class MediaNetBannerListener: NSObject {
     private let bannerRef: () -> MediaNetBanner?
     private weak var handle: MediaNetBannerHandle?
     private let placement: BytesAdPlacement
+    private let requestedSizes: [BytesAdSize]
     private let callback: BytesAdAdapterCallback
 
     /// Pending → Loaded XOR Pending → Failed (atomic).
@@ -380,6 +385,7 @@ internal final class MediaNetBannerListener: NSObject {
         banner: MediaNetBanner,
         handle: MediaNetBannerHandle,
         placement: BytesAdPlacement,
+        requestedSizes: [BytesAdSize],
         callback: BytesAdAdapterCallback
     ) {
         // The bridge holds a strong ref to the underlying banner via the
@@ -388,6 +394,7 @@ internal final class MediaNetBannerListener: NSObject {
         self.bannerRef = { banner }
         self.handle = handle
         self.placement = placement
+        self.requestedSizes = requestedSizes
         self.callback = callback
     }
 
@@ -413,26 +420,33 @@ internal final class MediaNetBannerListener: NSObject {
 
     private func oversizeRejectionMessage(creativeSize: CGSize?) -> String? {
         guard case .bottom = placement else { return nil }
-        guard let creativeSize, creativeSize.width > 0, creativeSize.height > 0 else {
+        guard let creativeSize,
+              creativeSize.width.isFinite, creativeSize.height.isFinite,
+              creativeSize.width > 0, creativeSize.height > 0 else {
             return "creative size unknown for bottom placement"
         }
-        guard let maxSize = MediaNetAdAdapter.maxSize(for: placement) else {
+        if requestedSizes.contains(where: {
+            creativeSize.width <= CGFloat($0.width) && creativeSize.height <= CGFloat($0.height)
+        }) {
             return nil
         }
-        guard creativeSize.width > CGFloat(maxSize.width) || creativeSize.height > CGFloat(maxSize.height) else {
-            return nil
-        }
-        return "creative \(Int(creativeSize.width))x\(Int(creativeSize.height)) exceeds \(placement) max \(maxSize.width)x\(maxSize.height)"
+        let creativeDimensions = [creativeSize.width, creativeSize.height].map { dimension in
+            if let integral = Int(exactly: dimension) {
+                return String(integral)
+            }
+            return String(describing: dimension)
+        }.joined(separator: "x")
+        let requestedDimensions = requestedSizes.map(\.dimensionString).joined(separator: ",")
+        return "creative \(creativeDimensions) exceeds all \(placement) request sizes: \(requestedDimensions)"
     }
 
     private static func metadata(creativeSize: CGSize?) -> BytesAdMetadata {
-        guard let creativeSize, creativeSize.width > 0, creativeSize.height > 0 else {
+        guard let creativeSize, creativeSize.width > 0, creativeSize.height > 0,
+              let width = Int(exactly: creativeSize.width.rounded(.towardZero)),
+              let height = Int(exactly: creativeSize.height.rounded(.towardZero)) else {
             return BytesAdMetadata(size: nil, type: .banner)
         }
-        return BytesAdMetadata(
-            size: BytesAdSize(width: Int(creativeSize.width), height: Int(creativeSize.height)),
-            type: .banner
-        )
+        return BytesAdMetadata(size: BytesAdSize(width: width, height: height), type: .banner)
     }
 
     func onAdFailed(message: String?) {

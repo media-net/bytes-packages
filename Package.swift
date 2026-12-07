@@ -21,13 +21,13 @@ let package = Package(
         // transitively) plus the Media.net renderer. Generated from
         // bytes-sdk-ios/Package.swift — do not edit by hand.
         .package(url: "https://github.com/media-net/medianetadsdk-dist", from: "1.1.0"),
-        .package(url: "https://github.com/media-net/ios-packages", from: "1.1.1"),
+        .package(url: "https://github.com/media-net/ios-packages", from: "1.1.2"),
     ],
     targets: [
         .binaryTarget(
             name: "BytesSDK",
-            url: "https://github.com/media-net/bytes-packages/releases/download/v1.1.1/BytesSDK-1.1.1.xcframework.zip",
-            checksum: "dbc58e2299e4623997079f5492b2ebe70886e11d6586fe5d8243b3368345631c"
+            url: "https://github.com/media-net/bytes-packages/releases/download/v1.1.2/BytesSDK-1.1.2.xcframework.zip",
+            checksum: "7bd5a4ec5350419cdec3e5957a89e5b0ba6f0a902958be87e1c4234714a38c8f"
         ),
         // Media.net ad source — thin glue shipped as source. Mirrors the
         // adapter target in bytes-sdk-ios: depends on the core binary plus the
