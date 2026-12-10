@@ -26,8 +26,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "BytesSDK",
-            url: "https://github.com/media-net/bytes-packages/releases/download/v1.1.2/BytesSDK-1.1.2.xcframework.zip",
-            checksum: "7bd5a4ec5350419cdec3e5957a89e5b0ba6f0a902958be87e1c4234714a38c8f"
+            url: "https://github.com/media-net/bytes-packages/releases/download/v1.1.3/BytesSDK-1.1.3.xcframework.zip",
+            checksum: "d4c8aa2f7475456f6a25aa3758c5e5489c405a3a2f45d7c1cbfb2fe8c8a8f385"
         ),
         // Media.net ad source — thin glue shipped as source. Mirrors the
         // adapter target in bytes-sdk-ios: depends on the core binary plus the

@@ -1,7 +1,7 @@
 # BytesSDK for iOS
 
 Media.net **BytesSDK** adds a full-screen, vertical-video (shorts-style) feed to
-an iOS app. Current release: **1.1.2**.
+an iOS app. Current release: **1.1.3**.
 
 Two products ship from this repo:
 
@@ -24,7 +24,7 @@ In Xcode, choose File > Add Package Dependencies and enter the repo URL, or add
 it to `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/media-net/bytes-packages.git", from: "1.1.2")
+.package(url: "https://github.com/media-net/bytes-packages.git", from: "1.1.3")
 ```
 
 Add both `BytesSDK` and `BytesAdSourceMediaNet` to your app target. The Media.net
@@ -39,8 +39,8 @@ platform :ios, '15.0'
 use_frameworks! :linkage => :static
 
 target 'YourApp' do
-  pod 'BytesSDK', :podspec => 'https://raw.githubusercontent.com/media-net/bytes-packages/v1.1.2/BytesSDK.podspec'
-  pod 'BytesAdSourceMediaNet', :podspec => 'https://raw.githubusercontent.com/media-net/bytes-packages/v1.1.2/BytesAdSourceMediaNet.podspec'
+  pod 'BytesSDK', :podspec => 'https://raw.githubusercontent.com/media-net/bytes-packages/v1.1.3/BytesSDK.podspec'
+  pod 'BytesAdSourceMediaNet', :podspec => 'https://raw.githubusercontent.com/media-net/bytes-packages/v1.1.3/BytesAdSourceMediaNet.podspec'
 
   # Media.net Ad SDK and renderer
   pod 'MediaNetAdSDK', :podspec => 'https://raw.githubusercontent.com/media-net/medianetadsdk-dist/v1.1.0/MediaNetAdSDK.podspec'
@@ -175,9 +175,9 @@ it embeds it.
 
 ## Manual install
 
-Download `BytesSDK-1.1.2.xcframework.zip` from the
-[release assets](https://github.com/media-net/bytes-packages/releases/tag/v1.1.2),
+Download `BytesSDK-1.1.3.xcframework.zip` from the
+[release assets](https://github.com/media-net/bytes-packages/releases/tag/v1.1.3),
 unzip it, and drag `BytesSDK.xcframework` into your target with Embed & Sign.
-`BytesSDK-1.1.2.dSYMs.zip` holds the debug symbols for crash reports.
+`BytesSDK-1.1.3.dSYMs.zip` holds the debug symbols for crash reports.
 Media.net ads still need the ad source and its dependencies, so prefer Swift
 Package Manager or CocoaPods.

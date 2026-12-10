@@ -55,12 +55,6 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
     // Reads the configured sizes from the SDK; swapped in tests.
     private let configuredSizes: (BytesAdPlacement) -> [BytesAdSize]
 
-    /// Sends the `mnet_renderer_not_ready` beacon. Main thread only (called from
-    /// `continueLoad`). Swapped in tests.
-    static var reportRendererNotReady: (BytesAdPlacement) -> Void = { placement in
-        MainActor.assumeIsolated { Bytes.logAdRendererNotReady(placement: placement) }
-    }
-
     /// Public constructor. The adapter owns the per-placement Prebid config
     /// ID and GAM ad unit; the sizes come from the publisher's ad configuration.
     ///
@@ -165,11 +159,11 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
     private static let cachedCodeVersion =
         "\(MediaNetAdSDKClient.shared.sdkVersion)__\(MNRPluginRenderer.shared.version)"
 
-    /// Starts the Media.net wrapper init (and the renderer plugin's
-    /// registration) at Bytes SDK init, so the plugin is usually registered —
-    /// and advertised in the auction request — by the time the first ad is
-    /// due. Does not delay auctions: `loadBanner` still waits only for the
-    /// wrapper's `configure`, as before.
+    /// Starts the Media.net init at Bytes SDK init: the renderer plugin's
+    /// registration and the wrapper's `configure`, in parallel. `loadBanner`
+    /// waits for both, so starting early means the first ad usually does not
+    /// wait on them. If either fails, ads stay off for the rest of the
+    /// process and every load fails with `codeSdkNotInitialized`.
     public func prepare() {
         log.notice("prepare — warming up Media.net SDK")
         initializer.ensureInitialized(
@@ -298,10 +292,6 @@ public final class MediaNetAdAdapter: BytesAdAdapter {
         banner.setListener(prebidListener)
         handle.retainListener(prebidListener)
         banner.disableAutoRefresh()
-        if !DefaultMediaNetSdkInitRunner.rendererAnswered {
-            log.notice("MNRPluginRenderer not registered yet — starting auction without it")
-            Self.reportRendererNotReady(placement)
-        }
         banner.loadAd()
     }
 }

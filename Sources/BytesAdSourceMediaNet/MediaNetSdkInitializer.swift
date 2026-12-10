@@ -4,18 +4,21 @@ import MediaNetAdSDK
 import MediaNetRendererAdSDK
 import GoogleMobileAds
 
-/// Wraps Media.net's `MediaNetAdSDKClient.shared.configure(...)` call (plus
-/// GMA's `MobileAds.shared.start()`) so it can be mocked in unit tests.
-/// Production uses ``Default``, a process-wide singleton that coalesces
-/// concurrent init requests and runs the real init at most once per
-/// process. Tests inject a fake.
+/// Brings up the Media.net stack, the renderer plugin
+/// (`MNRPluginRenderer.initialize`) and the Ad SDK
+/// (`MediaNetAdSDKClient.shared.configure(...)`, plus GMA's
+/// `MobileAds.shared.start()`), behind a seam that unit tests can mock.
+/// Production uses ``DefaultMediaNetSdkInitializer``, a process-wide
+/// singleton that coalesces concurrent init requests and runs the real init
+/// at most once per process. Tests inject a fake.
 ///
-/// `then` is invoked with `true` on success, `false` on failure. Once a
-/// terminal result is known (success or failure), all future
-/// `ensureInitialized` calls fire `then` with that result immediately.
-/// The wrapper init is never retried — a failed init is treated as a
-/// terminal config error; the host has to fix it (new accountID, new
-/// Info.plist) and restart the process.
+/// `then` is invoked with `true` once the renderer has registered and the Ad
+/// SDK has configured, `false` as soon as either fails. Once a terminal
+/// result is known (success or failure), all future `ensureInitialized`
+/// calls fire `then` with that result immediately. A failed init is never
+/// retried within the process: no ads until the next launch, whether the
+/// cause is the host's config (wrong accountID, Info.plist) or a config
+/// fetch that failed at launch.
 internal protocol MediaNetSdkInitializer {
     func ensureInitialized(
         accountID: String,
@@ -24,7 +27,8 @@ internal protocol MediaNetSdkInitializer {
     )
 }
 
-/// SPI for the wrapper's static init call. Production uses ``Default``;
+/// Runs the real init of both legs; ``DefaultMediaNetSdkInitializer`` makes
+/// that once per process. Production uses ``DefaultMediaNetSdkInitRunner``;
 /// tests inject a fake to drive the state machine deterministically.
 internal protocol MediaNetSdkInitRunner {
     func runInit(
@@ -34,61 +38,156 @@ internal protocol MediaNetSdkInitRunner {
     )
 }
 
+/// Starts the renderer plugin and the Ad SDK in parallel and reports one
+/// result: `true` once the renderer has registered and the Ad SDK has
+/// configured, `false` as soon as either fails, without waiting for the
+/// other (Android does the same). Without the renderer, bids meant for it
+/// would render through Prebid's default renderer, so ads stay off instead.
 internal final class DefaultMediaNetSdkInitRunner: MediaNetSdkInitRunner {
-    /// True once `MNRPluginRenderer.initialize` has called back (registered
-    /// or not). Until then Prebid doesn't list the plugin in an auction's
-    /// `ext` (#448). Thread-safe: set from the renderer's callback, read at
-    /// auction start.
-    static var rendererAnswered: Bool {
-        get { rendererLock.lock(); defer { rendererLock.unlock() }; return _rendererAnswered }
-        set { rendererLock.lock(); _rendererAnswered = newValue; rendererLock.unlock() }
+    /// Registers the renderer plugin for `customerId` and reports whether it
+    /// registered.
+    typealias RegisterRenderer = (
+        _ customerId: String,
+        _ completion: @escaping (_ registered: Bool) -> Void
+    ) -> Void
+    /// Configures the Ad SDK and reports `true` only if it is ready to serve.
+    typealias Configure = (
+        _ accountID: String,
+        _ bundleIdentifier: String,
+        _ completion: @escaping (_ ok: Bool) -> Void
+    ) -> Void
+
+    private let registerRenderer: RegisterRenderer
+    private let configure: Configure
+
+    /// The defaults call the real SDKs; tests inject fakes.
+    init(
+        registerRenderer: @escaping RegisterRenderer = DefaultMediaNetSdkInitRunner.registerMediaNetRenderer,
+        configure: @escaping Configure = DefaultMediaNetSdkInitRunner.configureMediaNetSdk
+    ) {
+        self.registerRenderer = registerRenderer
+        self.configure = configure
     }
-    private static let rendererLock = NSLock()
-    private static var _rendererAnswered = false
 
     func runInit(
         accountID: String,
         bundleIdentifier: String,
         completion: @escaping (Bool) -> Void
     ) {
+        // Held by both legs' callbacks, so the result still arrives if this
+        // runner is released first.
+        let outcome = InitOutcome(completion: completion)
+        // The renderer's `customerId` is the same Media.net account ID used
+        // for the auction.
+        registerRenderer(accountID) { registered in
+            log.notice("MNRPluginRenderer registered=\(registered, privacy: .public)")
+            outcome.record(.renderer, ok: registered)
+        }
+        configure(accountID, bundleIdentifier) { ok in
+            outcome.record(.adSdk, ok: ok)
+        }
+    }
+
+    /// Registers the Media.net plugin renderer so bids tagged
+    /// `rendererName: MediaNetRenderer` render through MNRPluginRenderer.
+    /// The renderer answers on the main queue, once per call; a second call
+    /// after it registered answers `true` without registering again.
+    static func registerMediaNetRenderer(customerId: String, completion: @escaping (Bool) -> Void) {
         #if DEBUG
-        MediaNetAdSDKClient.shared.logLevel = .debug
         MNRPluginRenderer.shared.logLevel = .debug
         #endif
-        // Register the Media.net plugin renderer so bids tagged
-        // `rendererName: MediaNetRenderer` render through MNRPluginRenderer
-        // instead of falling back to the default Prebid renderer. The
-        // renderer's `customerId` is the same Media.net account ID used for
-        // the auction.
-        MNRPluginRenderer.initialize(customerId: accountID) { registered in
-            log.notice("MNRPluginRenderer registered=\(registered, privacy: .public)")
-            DefaultMediaNetSdkInitRunner.rendererAnswered = true
-        }
+        MNRPluginRenderer.initialize(customerId: customerId, completion: completion)
+    }
+
+    static func configureMediaNetSdk(accountID: String, bundleIdentifier: String, completion: @escaping (Bool) -> Void) {
+        #if DEBUG
+        MediaNetAdSDKClient.shared.logLevel = .debug
+        #endif
         MediaNetAdSDKClient.shared.configure(
             accountID: accountID,
             bundleIdentifier: bundleIdentifier
         ) { status, _ in
-            switch status {
-            case .succeeded:
-                MobileAds.shared.start(completionHandler: nil)
-                completion(true)
-            case .failed:
-                completion(false)
-            case .disabled:
+            if status == .disabled {
                 // Media.net's server-side kill switch: serving is off for this
                 // account on purpose, nothing is broken. No ads this session;
                 // the next launch's configure re-checks the server.
                 log.notice("Media.net SDK disabled by kill switch — no ads this session")
-                completion(false)
-            @unknown default:
-                completion(false)
             }
+            let ready = isReady(status)
+            if ready {
+                MobileAds.shared.start(completionHandler: nil)
+            }
+            completion(ready)
+        }
+    }
+
+    /// Whether the Ad SDK can serve after `configure`: only `.succeeded`.
+    /// The kill switch (`.disabled`) and any status added later count as
+    /// not ready.
+    static func isReady(_ status: MediaNetAdSDKInitializationStatus) -> Bool {
+        switch status {
+        case .succeeded: return true
+        case .failed, .disabled: return false
+        @unknown default: return false
         }
     }
 }
 
+/// Joins the two legs' answers into one result, reported exactly once.
+/// Each leg's first answer counts; later answers are ignored.
+private final class InitOutcome {
+    enum Leg {
+        case renderer
+        case adSdk
+
+        var notReadyDescription: String {
+            switch self {
+            case .renderer: return "renderer plugin not registered"
+            case .adSdk: return "Ad SDK not ready"
+            }
+        }
+    }
+
+    private let lock = NSLock()
+    private var rendererOk: Bool?
+    private var adSdkOk: Bool?
+    private var completion: ((Bool) -> Void)?
+
+    init(completion: @escaping (Bool) -> Void) {
+        self.completion = completion
+    }
+
+    func record(_ leg: Leg, ok: Bool) {
+        lock.lock()
+        switch leg {
+        case .renderer where rendererOk == nil: rendererOk = ok
+        case .adSdk where adSdkOk == nil: adSdkOk = ok
+        default: break
+        }
+        let result: Bool?
+        if rendererOk == false || adSdkOk == false {
+            result = false
+        } else if rendererOk == true && adSdkOk == true {
+            result = true
+        } else {
+            result = nil
+        }
+        let toFire = result == nil ? nil : completion
+        if toFire != nil { completion = nil }
+        lock.unlock()
+
+        guard let toFire, let result else { return }
+        if !result {
+            // Only the leg that just answered can be the one not ready: an
+            // earlier one would already have reported.
+            log.notice("Media.net init: \(leg.notReadyDescription, privacy: .public) — no ads this session")
+        }
+        toFire(result)
+    }
+}
+
 /// Default implementation. Thread-safe; the first call kicks off the
-/// wrapper init and any concurrent callers queue their callbacks until
+/// Media.net init and any concurrent callers queue their callbacks until
 /// init finishes. After completion (success or fail), subsequent
 /// callers get the cached result without re-init. A failed init is
 /// terminal — it never auto-retries.
@@ -133,8 +232,8 @@ internal final class DefaultMediaNetSdkInitializer: MediaNetSdkInitializer {
         // Synchronous-throw equivalent on iOS is harder (Swift throws are
         // explicit), but a misbehaving wrapper could still e.g. assert.
         // We let any Swift-level exception propagate; the trap will be
-        // visible in logs. Init failures from the wrapper come through
-        // the completion handler as `.failed`.
+        // visible in logs. Init failures from either leg (renderer or
+        // wrapper) come through the completion handler as `false`.
         initRunner.runInit(accountID: accountID, bundleIdentifier: bundleIdentifier) { [weak self] ok in
             self?.complete(ok)
         }
